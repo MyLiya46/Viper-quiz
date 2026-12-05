@@ -1,0 +1,579 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+from wxbridge import WeixinMessage
+
+from viper.wechat import (
+    AccountSession,
+    WECHAT_CONTEXT_KEY,
+    WECHAT_LAST_USED_KEY,
+    WECHAT_OUTBOX_KEY,
+    WECHAT_TARGET_KEY,
+    AccountUiClient,
+    BindingAdapter,
+    JsonFileStorage,
+    WechatRuntime,
+    flush_outbox,
+    format_question_messages,
+    mark_account_used,
+    queue_question_messages,
+    send_question_messages,
+    select_account,
+    discover_valid_accounts,
+    validate_saved_account,
+)
+from viper.cli import build_parser as build_cli_parser
+from viper.screen_analysis import AnalysisResult
+from viper.settings import AnalysisConfig, AppSettings, WechatConfig
+from viper.wechat_scheduler import run_application, run_wechat_schedule
+
+
+class WechatIntegrationTests(unittest.TestCase):
+    def test_run_application_replaces_window_config_without_import_error(self) -> None:
+        received_settings: list[AppSettings] = []
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            analysis = AnalysisConfig(
+                prompt_file=root / "prompt.txt",
+                output_dir=root / "output",
+                screenshot_archive_dir=root / "captures",
+                qa_records_file=root / "output" / "qa_records.json",
+                model="LLM-flash",
+                api_base_url="https://api.LLM.com",
+                api_key="test-key",
+                detail="original",
+                max_tokens=128,
+                timeout=10,
+                delay=0,
+            )
+            resolved = replace(
+                analysis,
+                window_handle=123,
+                window_title_actual="测试窗口",
+            )
+            settings = AppSettings(
+                analysis=analysis,
+                wechat=WechatConfig(
+                    state_file=root / "state" / "wechat.json",
+                    qr_file=root / "state" / "qr.png",
+                    target_user_id="",
+                    pairing_timeout_seconds=10,
+                    message_delay_seconds=0,
+                ),
+                interval_seconds=60,
+                max_runs=0,
+                run_on_start=True,
+            )
+            storage = SimpleNamespace(
+                close=AsyncMock(),
+            )
+            runtime = SimpleNamespace(
+                start=AsyncMock(),
+                stop=AsyncMock(),
+            )
+
+            async def fake_schedule(
+                active_settings: AppSettings,
+                active_runtime: Any,
+            ) -> None:
+                received_settings.append(active_settings)
+
+            with (
+                patch(
+                    "viper.wechat_scheduler.select_account_ui",
+                    AsyncMock(return_value=(storage, None)),
+                ),
+                patch("viper.wechat_scheduler.WechatRuntime", return_value=runtime),
+                patch("viper.wechat_scheduler.mark_account_used", AsyncMock()),
+                patch(
+                    "viper.wechat_scheduler.resolve_window_config",
+                    return_value=resolved,
+                ),
+                patch(
+                    "viper.wechat_scheduler.run_wechat_schedule",
+                    side_effect=fake_schedule,
+                ),
+            ):
+                asyncio.run(run_application(settings))
+
+        self.assertEqual(len(received_settings), 1)
+        self.assertEqual(received_settings[0].analysis.window_handle, 123)
+
+    def test_account_ui_exchanges_choice_and_qr_commands(self) -> None:
+        class FakeProcess:
+            def __init__(self) -> None:
+                self.return_code: int | None = None
+
+            def poll(self) -> int | None:
+                return self.return_code
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.return_code = 0
+                return 0
+
+            def terminate(self) -> None:
+                self.return_code = 1
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            account_path = root / "account.json"
+            with patch("viper.wechat.subprocess.Popen", return_value=FakeProcess()):
+                ui = AccountUiClient(
+                    [
+                        AccountSession(
+                            path=account_path,
+                            label="测试微信账号",
+                            target_user_id="wx-user-full-id@im.wechat",
+                            bot_id="bot-full-id@im.bot",
+                            nickname="测试昵称",
+                            last_used_at=123.0,
+                        )
+                    ]
+                )
+            initial = json.loads(
+                (ui.flow_dir / "initial.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(initial["accounts"][0]["label"], "测试微信账号")
+            self.assertEqual(
+                initial["accounts"][0]["target_user_id"],
+                "wx-user-full-id@im.wechat",
+            )
+            self.assertEqual(
+                initial["accounts"][0]["bot_id"],
+                "bot-full-id@im.bot",
+            )
+            self.assertEqual(initial["accounts"][0]["nickname"], "测试昵称")
+            self.assertTrue(initial["accounts"][0]["last_used"])
+
+            (ui.flow_dir / "event.json").write_text(
+                json.dumps(
+                    {"event": "existing", "path": str(account_path)},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            event = asyncio.run(ui.wait_for_selection())
+            self.assertEqual(event["event"], "existing")
+
+            qr_path = root / "qr.png"
+            asyncio.run(ui.show_qr(qr_path))
+            command = json.loads(
+                (ui.flow_dir / "command.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(command, {"action": "show_qr", "path": str(qr_path)})
+            asyncio.run(ui.close())
+
+    def test_account_use_time_is_persisted(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            storage = JsonFileStorage(Path(temporary_directory) / "account.json")
+
+            async def update() -> str | None:
+                await mark_account_used(storage)
+                value = await storage.get(WECHAT_LAST_USED_KEY)
+                await storage.close()
+                return value
+
+            saved_value = asyncio.run(update())
+
+        self.assertIsNotNone(saved_value)
+        self.assertGreater(float(saved_value or 0), 0)
+
+    def test_account_without_token_is_not_offered(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "empty.json"
+            result = asyncio.run(validate_saved_account(path, timeout=0.1))
+
+        self.assertIsNone(result)
+
+    def test_account_selection_offers_login_and_new_qr(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            saved_path = root / "accounts" / "saved.json"
+            saved_path.parent.mkdir(parents=True)
+            saved_path.write_text("{}", encoding="utf-8")
+            config = WechatConfig(
+                state_file=root / "legacy.json",
+                qr_file=root / "qr.png",
+                target_user_id="",
+                pairing_timeout_seconds=10,
+                message_delay_seconds=0,
+                accounts_dir=root / "accounts",
+                account_probe_timeout_seconds=0.1,
+            )
+            validator = AsyncMock(
+                return_value=AccountSession(
+                    path=saved_path,
+                    label="已登录微信 1",
+                )
+            )
+
+            async def choose() -> str:
+                storage = await select_account(
+                    config,
+                    input_func=lambda prompt: "1",
+                    output_func=lambda message: output.append(message),
+                    validator=validator,
+                )
+                await storage.close()
+                return str(storage.path)
+
+            output: list[str] = []
+            selected_path = asyncio.run(choose())
+
+        self.assertEqual(selected_path, str(saved_path.resolve()))
+        self.assertIn("1. 已登录微信 1", output)
+        self.assertTrue(any("重新扫码登录新的微信" in line for line in output))
+
+    def test_account_selection_can_create_new_login_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            saved_path = root / "accounts" / "saved.json"
+            saved_path.parent.mkdir(parents=True)
+            saved_path.write_text("{}", encoding="utf-8")
+            config = WechatConfig(
+                state_file=root / "legacy.json",
+                qr_file=root / "qr.png",
+                target_user_id="",
+                pairing_timeout_seconds=10,
+                message_delay_seconds=0,
+                accounts_dir=root / "accounts",
+                account_probe_timeout_seconds=0.1,
+            )
+            validator = AsyncMock(
+                return_value=AccountSession(
+                    path=saved_path,
+                    label="已登录微信 1",
+                )
+            )
+
+            async def choose() -> Path:
+                storage = await select_account(
+                    config,
+                    input_func=lambda prompt: "2",
+                    output_func=lambda message: None,
+                    validator=validator,
+                )
+                await storage.close()
+                return storage.path
+
+            selected_path = asyncio.run(choose())
+
+        self.assertEqual(selected_path.parent, (root / "accounts").resolve())
+        self.assertNotEqual(selected_path, saved_path.resolve())
+
+    def test_valid_accounts_are_sorted_by_recent_use(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            older = root / "older.json"
+            newer = root / "newer.json"
+            older.write_text("{}", encoding="utf-8")
+            newer.write_text("{}", encoding="utf-8")
+            config = WechatConfig(
+                state_file=root / "legacy.json",
+                qr_file=root / "qr.png",
+                target_user_id="",
+                pairing_timeout_seconds=10,
+                message_delay_seconds=0,
+                accounts_dir=root,
+                account_probe_timeout_seconds=0.1,
+            )
+
+            async def validator(path: Path) -> AccountSession:
+                timestamp = 2.0 if path == newer.resolve() else 1.0
+                return AccountSession(
+                    path=path.resolve(),
+                    label=path.name,
+                    last_used_at=timestamp,
+                )
+
+            accounts = asyncio.run(
+                discover_valid_accounts(config, validator=validator)
+            )
+
+        self.assertEqual([account.path.name for account in accounts], [
+            "newer.json",
+            "older.json",
+        ])
+
+    def test_viper_start_is_the_default_command(self) -> None:
+        parser = build_cli_parser()
+
+        self.assertEqual(parser.parse_args([]).command, "start")
+        self.assertEqual(parser.parse_args(["start"]).command, "start")
+
+    def test_qr_popup_closes_after_successful_authentication(self) -> None:
+        popup_instances: list[Any] = []
+
+        class FakePopup:
+            def __init__(self, path: Path) -> None:
+                self.path = path
+                self.error = None
+                self.closed = False
+                popup_instances.append(self)
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeBridge:
+            async def start(self) -> None:
+                pass
+
+            async def stop(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            storage = JsonFileStorage(root / "wxbridge.json")
+            runtime = WechatRuntime(
+                WechatConfig(
+                    state_file=root / "wxbridge.json",
+                    qr_file=root / "qr.png",
+                    target_user_id="",
+                    pairing_timeout_seconds=10,
+                    message_delay_seconds=0,
+                ),
+                storage,
+            )
+            with (
+                patch.object(runtime.auth, "load_token", AsyncMock(return_value=None)),
+                patch.object(
+                    runtime.auth,
+                    "start_login",
+                    AsyncMock(return_value=("qr-token", "https://example.com/qr")),
+                ),
+                patch.object(
+                    runtime.auth,
+                    "poll_login",
+                    AsyncMock(return_value="confirmed"),
+                ),
+                patch.object(runtime, "_wait_for_binding", AsyncMock()),
+                patch(
+                    "viper.wechat.write_qr_image",
+                    return_value=root / "qr.png",
+                ),
+                patch("viper.wechat.QrPopup", FakePopup),
+                patch("viper.wechat.WeixinBridge", return_value=FakeBridge()),
+            ):
+                asyncio.run(runtime.start())
+            asyncio.run(storage.close())
+
+        self.assertEqual(len(popup_instances), 1)
+        self.assertTrue(popup_instances[0].closed)
+
+    def test_format_question_messages_creates_one_message_per_question(self) -> None:
+        messages = format_question_messages(
+            [
+                {
+                    "question": "第一题",
+                    "answer": "答案一",
+                    "analysis": "解析一",
+                },
+                {
+                    "question": "第二题",
+                    "answer": "答案二",
+                    "analysis": "解析二",
+                },
+            ]
+        )
+
+        self.assertEqual(len(messages), 2)
+        self.assertIn("【问题】第一题", messages[0])
+        self.assertIn("【答案】答案一", messages[0])
+        self.assertIn("【解析】解析一", messages[0])
+        self.assertIn("【问题】第二题", messages[1])
+
+    def test_json_file_storage_persists_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "wxbridge.json"
+
+            async def write_then_read() -> str | None:
+                writer = JsonFileStorage(path)
+                await writer.set(WECHAT_TARGET_KEY, "user-1")
+                await writer.close()
+                reader = JsonFileStorage(path)
+                try:
+                    return await reader.get(WECHAT_TARGET_KEY)
+                finally:
+                    await reader.close()
+
+            self.assertEqual(asyncio.run(write_then_read()), "user-1")
+
+    def test_binding_adapter_records_user_and_context(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            storage = JsonFileStorage(Path(temporary_directory) / "wxbridge.json")
+            adapter = BindingAdapter(storage)
+
+            async def bind() -> None:
+                await adapter.reply(
+                    WeixinMessage(
+                        from_user_id="user-1",
+                        context_token="context-1",
+                        items=[],
+                    )
+                )
+                self.assertEqual(await storage.get(WECHAT_TARGET_KEY), "user-1")
+                self.assertEqual(await storage.get(WECHAT_CONTEXT_KEY), "context-1")
+                await storage.close()
+
+            asyncio.run(bind())
+
+    def test_binding_adapter_rejects_other_user_when_target_is_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            storage = JsonFileStorage(Path(temporary_directory) / "wxbridge.json")
+            adapter = BindingAdapter(storage, target_user_id="owner")
+
+            async def attempt() -> tuple[str, str | None]:
+                reply = await adapter.reply(
+                    WeixinMessage(
+                        from_user_id="other",
+                        context_token="context-other",
+                        items=[],
+                    )
+                )
+                context = await storage.get(WECHAT_CONTEXT_KEY)
+                await storage.close()
+                return reply.items[0].text, context
+
+            reply_text, context = asyncio.run(attempt())
+            self.assertIn("未授权", reply_text)
+            self.assertIsNone(context)
+
+    def test_send_question_messages_sends_one_message_per_question(self) -> None:
+        calls: list[dict[str, Any]] = []
+
+        class FakeClient:
+            async def sendmessage(self, **kwargs: Any) -> bool:
+                calls.append(kwargs)
+                return True
+
+        questions = [
+            {"question": "问题一", "answer": "答案一", "analysis": "解析一"},
+            {"question": "问题二", "answer": "答案二", "analysis": "解析二"},
+        ]
+
+        async def send() -> None:
+            await send_question_messages(
+                FakeClient(),
+                client=SimpleNamespace(),
+                to_user_id="user-1",
+                context_token="context-1",
+                questions=questions,
+                delay_seconds=0,
+            )
+
+        asyncio.run(send())
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(call["to_user_id"] == "user-1" for call in calls))
+        self.assertTrue(all(call["context_token"] == "context-1" for call in calls))
+
+    def test_failed_outbox_message_is_kept_for_retry(self) -> None:
+        calls: list[str] = []
+
+        class FakeClient:
+            async def sendmessage(self, **kwargs: Any) -> bool:
+                calls.append(kwargs["text"])
+                return len(calls) == 1
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            storage = JsonFileStorage(Path(temporary_directory) / "wxbridge.json")
+
+            async def exercise() -> str:
+                await queue_question_messages(
+                    storage,
+                    [
+                        {"question": "问题一", "answer": "答案一", "analysis": "解析一"},
+                        {"question": "问题二", "answer": "答案二", "analysis": "解析二"},
+                    ],
+                )
+                with self.assertRaisesRegex(RuntimeError, "发送失败"):
+                    await flush_outbox(
+                        storage,
+                        FakeClient(),
+                        client=SimpleNamespace(),
+                        to_user_id="user-1",
+                        context_token="context-1",
+                        delay_seconds=0,
+                    )
+                outbox = await storage.get(WECHAT_OUTBOX_KEY)
+                await storage.close()
+                return outbox or "[]"
+
+            remaining = asyncio.run(exercise())
+            self.assertEqual(len(json.loads(remaining)), 1)
+            self.assertEqual(len(calls), 2)
+
+    def test_wechat_schedule_passes_each_question_to_runtime(self) -> None:
+        question_items = [
+            {"question": "问题一", "answer": "答案一", "analysis": "解析一"},
+            {"question": "问题二", "answer": "答案二", "analysis": "解析二"},
+        ]
+        received: list[list[dict[str, Any]]] = []
+
+        class FakeRuntime:
+            async def send_questions(
+                self,
+                questions: list[dict[str, Any]],
+            ) -> None:
+                received.append(questions)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            analysis = AnalysisConfig(
+                prompt_file=root / "prompt.txt",
+                output_dir=root / "output",
+                screenshot_archive_dir=root / "captures",
+                qa_records_file=root / "output" / "qa_records.json",
+                model="LLM-flash",
+                api_base_url="https://api.LLM.com",
+                api_key="test-key",
+                detail="original",
+                max_tokens=128,
+                timeout=10,
+                delay=0,
+            )
+            settings = AppSettings(
+                analysis=analysis,
+                wechat=WechatConfig(
+                    state_file=root / "state" / "wechat.json",
+                    qr_file=root / "state" / "qr.png",
+                    target_user_id="",
+                    pairing_timeout_seconds=10,
+                    message_delay_seconds=0,
+                ),
+                interval_seconds=0.001,
+                max_runs=1,
+                run_on_start=True,
+            )
+
+            def analyzer(_: AnalysisConfig) -> AnalysisResult:
+                return AnalysisResult(
+                    screenshot_path=root / "capture.png",
+                    answer_path=root / "response.md",
+                    metadata_path=root / "metadata.json",
+                    qa_records_path=root / "qa_records.json",
+                    question_items=question_items,
+                    answer="rendered answer",
+                )
+
+            asyncio.run(
+                run_wechat_schedule(
+                    settings,
+                    FakeRuntime(),  # type: ignore[arg-type]
+                    analyzer=analyzer,
+                )
+            )
+
+        self.assertEqual(received, [question_items])
+
+
+if __name__ == "__main__":
+    unittest.main()

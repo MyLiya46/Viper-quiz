@@ -1,0 +1,32 @@
+[project]
+name = "viper"
+version = "0.1.0"
+description = "Viper: scheduled screen-based knowledge Q&A with LLM"
+readme = "README.md"
+authors = [
+    { name = "MyLiya", email = "guojie2002@outlook.com" }
+]
+requires-python = ">=3.15"
+dependencies = [
+    "httpx>=0.27,<1",
+    "openai>=1.0.0,<3",
+    "pillow>=13.0.0",
+    "qrcode[pil]>=8,<9",
+    "python-dotenv>=1.0,<2",
+    "wgc-python>=2.1.1,<3",
+    "wxbridge>=0.5,<0.6",
+]
+
+[project.scripts]
+viper = "viper.cli:main"
+viper-once = "viper.screen_analysis:main"
+viper-wechat = "viper.wechat_scheduler:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<10",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
