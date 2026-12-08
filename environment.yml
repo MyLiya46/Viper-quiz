@@ -1,0 +1,10 @@
+name: viper-quiz
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.15
+  - pip
+  - tk
+  - pip:
+      - '-e .'
