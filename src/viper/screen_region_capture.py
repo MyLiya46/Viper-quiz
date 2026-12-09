@@ -27,6 +27,10 @@ except ImportError:
 SUPPORTED_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
+class WindowSelectionCancelled(Exception):
+    """The user cancelled the interactive window selection."""
+
+
 @dataclass(frozen=True, slots=True)
 class WindowTarget:
     handle: int
@@ -288,6 +292,7 @@ def list_visible_windows() -> list[WindowTarget]:
 def select_window(
     title_hint: str = "",
     *,
+    keyboard: bool = False,
     input_func: Callable[[str], str] = input,
     output_func: Callable[[str], None] = print,
 ) -> WindowTarget:
@@ -309,15 +314,25 @@ def select_window(
     if not candidates:
         raise RuntimeError("当前没有可截取的可见窗口")
 
+    labels = [
+        window.title + (" [已最小化]" if window.minimized else "")
+        for window in candidates
+    ]
+    if keyboard:
+        from .terminal_menu import choose_in_console
+
+        choice = choose_in_console("窗口选择", labels)
+        if choice is not None:
+            return candidates[choice]
+
     output_func("请选择要截图的窗口：")
-    for index, window in enumerate(candidates, start=1):
-        suffix = " [已最小化]" if window.minimized else ""
-        output_func(f"{index:>2}. {window.title}{suffix}")
+    for index, label in enumerate(labels, start=1):
+        output_func(f"{index:>2}. {label}")
 
     while True:
         raw_choice = input_func("输入窗口编号（直接回车取消）：").strip()
         if not raw_choice:
-            raise RuntimeError("已取消窗口选择")
+            raise WindowSelectionCancelled("已取消窗口选择")
         try:
             choice = int(raw_choice)
         except ValueError:

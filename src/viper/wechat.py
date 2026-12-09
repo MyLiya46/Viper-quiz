@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from uuid import uuid4
 
 import httpx
 import qrcode
+from openai import AsyncOpenAI, OpenAIError
 from wxbridge import (
     AIAdapter,
     ILinkHTTPError,
@@ -29,7 +31,7 @@ from wxbridge import (
 )
 from wxbridge.ilink_client import ILinkClient
 
-from .settings import WechatConfig
+from .settings import AnalysisConfig, WechatConfig
 
 
 WECHAT_TARGET_KEY = "viper:wechat:target_user_id"
@@ -410,7 +412,7 @@ async def select_account_ui(
     *,
     validator: Callable[[Path], Awaitable[AccountSession | None]] | None = None,
 ) -> tuple[JsonFileStorage, AccountUiClient | None]:
-    """Use the Tk UI for account selection and subsequent QR display."""
+    """Select a WeChat account in the graphical picker and display the login QR as needed."""
     valid_accounts = await discover_valid_accounts(config, validator=validator)
     ui = AccountUiClient(valid_accounts)
     try:
@@ -437,24 +439,64 @@ async def mark_account_used(storage: JsonFileStorage) -> None:
 
 
 class BindingAdapter(AIAdapter):
-    """Bind the first WeChat sender and continuously refresh its context token."""
+    """Keep the owner's session current and answer independent text prompts."""
 
-    def __init__(self, storage: JsonFileStorage, target_user_id: str = "") -> None:
+    def __init__(
+        self,
+        storage: JsonFileStorage,
+        target_user_id: str = "",
+        *,
+        analysis_config: AnalysisConfig | None = None,
+    ) -> None:
         self.storage = storage
         self.target_user_id = target_user_id.strip()
+        self.analysis_config = analysis_config
 
     async def reply(self, message: WeixinMessage) -> Reply:
-        expected_user_id = self.target_user_id or await self.storage.get(
-            WECHAT_TARGET_KEY
-        )
+        bound_user_id = await self.storage.get(WECHAT_TARGET_KEY)
+        expected_user_id = self.target_user_id or bound_user_id
         if expected_user_id and message.from_user_id != expected_user_id:
             return Reply.text("未授权：此微信账号不是 Viper 的绑定用户。")
         if not message.context_token:
             return Reply.text("绑定失败：微信未提供会话凭证，请重新发送一条消息。")
 
-        await self.storage.set(WECHAT_TARGET_KEY, message.from_user_id)
+        if bound_user_id != message.from_user_id:
+            await self.storage.set(WECHAT_TARGET_KEY, message.from_user_id)
         await self.storage.set(WECHAT_CONTEXT_KEY, message.context_token)
-        return Reply.text("Viper 微信绑定成功。后续题目答案会自动发送到这里。")
+
+        config = self.analysis_config
+        if config is None:
+            return Reply.text("Viper 微信绑定成功。后续题目答案会自动发送到这里。")
+
+        prompt = "\n".join(
+            item.text for item in message.items
+            if item.type == 1 and item.text and item.text.strip()
+        )
+        if not prompt:
+            if bound_user_id != message.from_user_id:
+                return Reply.text("Viper 微信绑定成功。发送文字即可向模型提问。")
+            return Reply.text("请发送文字向模型提问。")
+
+        try:
+            async with AsyncOpenAI(
+                api_key=config.api_key,
+                base_url=config.api_base_url,
+                timeout=config.timeout,
+                max_retries=0,
+            ) as client:
+                response = await client.chat.completions.create(
+                    model=config.model,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=config.max_tokens,
+                )
+        except OpenAIError as error:
+            logging.getLogger(__name__).warning("微信文字问答失败 (%s)", type(error).__name__)
+            return Reply.text("暂时无法取得模型回复，请稍后重试。")
+
+        answer = response.choices[0].message.content if response.choices else None
+        if not answer or not answer.strip():
+            return Reply.text("模型没有返回文字，请换个问法或稍后重试。")
+        return Reply.text(answer)
 
 
 def format_question_messages(questions: list[dict[str, Any]]) -> list[str]:
@@ -604,11 +646,19 @@ def write_qr_image(content: str, output_path: Path) -> Path:
 class WechatRuntime:
     """Manage WXBridge login, binding, and outgoing question messages."""
 
-    def __init__(self, config: WechatConfig, storage: JsonFileStorage) -> None:
+    def __init__(
+        self,
+        config: WechatConfig,
+        storage: JsonFileStorage,
+        *,
+        analysis_config: AnalysisConfig | None = None,
+    ) -> None:
         self.config = config
         self.storage = storage
         self.auth = WeixinAuth(storage)
-        self.adapter = BindingAdapter(storage, config.target_user_id)
+        self.adapter = BindingAdapter(
+            storage, config.target_user_id, analysis_config=analysis_config,
+        )
         self.bridge: WeixinBridge | None = None
 
     async def start(self, ui: AccountUiClient | None = None) -> None:
@@ -656,12 +706,20 @@ class WechatRuntime:
         print("微信桥接已启动，等待绑定会话。", flush=True)
         await self._wait_for_binding()
 
+    async def _bound_session(self) -> tuple[str, str] | None:
+        target = await self.storage.get(WECHAT_TARGET_KEY)
+        configured_target = self.config.target_user_id.strip()
+        if not target or (configured_target and target != configured_target):
+            return None
+        context = await self.storage.get(WECHAT_CONTEXT_KEY)
+        return (target, context) if context else None
+
     async def _wait_for_binding(self) -> None:
         deadline = time.monotonic() + self.config.pairing_timeout_seconds
         while time.monotonic() < deadline:
-            target = await self.storage.get(WECHAT_TARGET_KEY)
-            context = await self.storage.get(WECHAT_CONTEXT_KEY)
-            if target and context:
+            session = await self._bound_session()
+            if session is not None:
+                target, _ = session
                 print(f"微信绑定完成：{target}", flush=True)
                 return
             await asyncio.sleep(1)
@@ -677,10 +735,10 @@ class WechatRuntime:
         if token_info is None:
             raise WechatError("微信登录已失效，请重新启动并扫码登录")
         token, _, base_url = token_info
-        target = await self.storage.get(WECHAT_TARGET_KEY)
-        context = await self.storage.get(WECHAT_CONTEXT_KEY)
-        if not target or not context:
+        session = await self._bound_session()
+        if session is None:
             raise WechatError("尚未绑定微信用户，请先向 Bot 发送一条消息")
+        target, context = session
 
         ilink = ILinkClient(bot_token=token, base_url=base_url)
         async with httpx.AsyncClient() as client:

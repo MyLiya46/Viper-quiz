@@ -19,6 +19,7 @@ from .screen_analysis import (
     require_api_key,
     resolve_window_config,
 )
+from .screen_region_capture import WindowSelectionCancelled
 from .settings import (
     AnalysisConfig,
     AppSettings,
@@ -108,6 +109,9 @@ def main() -> int:
         load_prompt(config.prompt_file)
         config = resolve_window_config(config)
         settings = replace(settings, analysis=config)
+    except WindowSelectionCancelled as cancellation:
+        print(cancellation)
+        return 0
     except EOFError:
         print("配置错误：窗口选择被取消或终端没有可用输入", file=sys.stderr)
         return 1

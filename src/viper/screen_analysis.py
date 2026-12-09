@@ -18,6 +18,7 @@ from openai import OpenAI
 
 try:
     from .screen_region_capture import (
+        WindowSelectionCancelled,
         WindowTarget,
         capture_window,
         capture_region,
@@ -33,6 +34,7 @@ try:
     )
 except ImportError:
     from screen_region_capture import (  # type: ignore[no-redef]
+        WindowSelectionCancelled,
         WindowTarget,
         capture_window,
         capture_region,
@@ -113,13 +115,13 @@ def resolve_region(config: AnalysisConfig) -> ScreenRegion:
     return ScreenRegion(x=left, y=top, width=width, height=height)
 
 
-def resolve_window_config(config: AnalysisConfig) -> AnalysisConfig:
+def resolve_window_config(config: AnalysisConfig, *, keyboard: bool = False) -> AnalysisConfig:
     """Resolve the configured window selector to a stable window handle."""
     if config.capture_mode != "window":
         return config
 
     try:
-        target = select_window(config.window_title)
+        target = select_window(config.window_title, keyboard=keyboard)
     except RuntimeError as error:
         raise AnalysisError(str(error)) from error
 
@@ -490,6 +492,9 @@ def main() -> int:
         load_prompt(config.prompt_file)
         config = resolve_window_config(config)
         result = analyze_screen(config)
+    except WindowSelectionCancelled as cancellation:
+        print(cancellation)
+        return 0
     except EOFError:
         print("分析失败：窗口选择被取消或终端没有可用输入", file=sys.stderr)
         return 1

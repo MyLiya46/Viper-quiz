@@ -11,7 +11,7 @@ from .wechat_scheduler import main as wechat_main
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="viper",
-        description="Viper 默认启动微信问答推送流程。",
+        description="启动微信文字问答和定时截图推送。",
     )
     parser.add_argument(
         "command",

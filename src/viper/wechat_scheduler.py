@@ -20,12 +20,14 @@ from .screen_analysis import (
     require_api_key,
     resolve_window_config,
 )
+from .screen_region_capture import WindowSelectionCancelled
 from .settings import (
     AnalysisConfig,
     AppSettings,
     SettingsError,
     load_settings,
 )
+from .terminal_menu import SelectionCancelled
 from .wechat import WechatError, WechatRuntime, mark_account_used, select_account_ui
 
 
@@ -35,7 +37,7 @@ Sleeper = Callable[[float], Awaitable[None]]
 
 def build_parser() -> argparse.ArgumentParser:
     return argparse.ArgumentParser(
-        description="定时截图和 LLM 问答，并把每道题通过 WXBridge 发送到微信。"
+        description="在微信中与模型对话，并定时截图和推送答案。"
     )
 
 
@@ -120,7 +122,10 @@ async def run_application(settings: AppSettings) -> None:
     storage, account_ui = await select_account_ui(settings.wechat)
     runtime: WechatRuntime | None = None
     try:
-        runtime = WechatRuntime(settings.wechat, storage)
+        config = settings.analysis
+        runtime = WechatRuntime(settings.wechat, storage, analysis_config=config)
+        if account_ui is None:
+            config = resolve_window_config(config, keyboard=True)
         try:
             await runtime.start(account_ui)
         except WechatError:
@@ -130,9 +135,9 @@ async def run_application(settings: AppSettings) -> None:
                 f"微信初始化失败：{type(error).__name__}: {error}"
             ) from error
         await mark_account_used(storage)
-        config = resolve_window_config(settings.analysis)
-        settings = replace(settings, analysis=config)
-        await run_wechat_schedule(settings, runtime)
+        if account_ui is not None:
+            config = resolve_window_config(config, keyboard=True)
+        await run_wechat_schedule(replace(settings, analysis=config), runtime)
     finally:
         if runtime is not None:
             await runtime.stop()
@@ -157,6 +162,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         asyncio.run(run_application(settings))
+    except (SelectionCancelled, WindowSelectionCancelled) as cancellation:
+        print(cancellation)
+        return 0
     except KeyboardInterrupt:
         print("\n已停止微信定时问答。")
         return 130

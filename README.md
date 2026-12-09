@@ -46,12 +46,18 @@ test -e .env || cp .env.example .env
 
 ## 运行
 
-| 环境 | 单次问答 | 定时问答并推送微信 |
+| 环境 | 单次问答 | 微信对话和定时截图推送 |
 | --- | --- | --- |
 | uv | `uv run --locked viper-once` | `uv run --locked viper start` |
 | Conda / venv（已激活） | `viper-once` | `viper start` |
 
-首次使用微信模式时扫码登录，再给 Bot 发一条消息完成绑定。后续可复用 `state/wechat_accounts/` 中的会话。可通过 `WECHAT_TARGET_USER_ID` 指定接收账号。
+在 Git Bash 中，已配置命令入口时，可在项目目录直接运行 `viper start`。也可以运行 `bash start.sh`。这两种方式都使用项目的 `.venv`。
+
+启动后会弹出微信账号选择窗口。需要手动选择截图窗口时，在终端按 **↑↓** 移动、**←→** 翻页、**空格或 Enter** 确认，或按 **Esc** 取消启动。
+
+首次使用微信模式时扫码登录，再给 Bot 发一条文字消息完成绑定并向模型提问。后续可复用 `state/wechat_accounts/` 中的会话。可通过 `WECHAT_TARGET_USER_ID` 指定接收账号。
+
+运行期间，在 Bot 聊天窗口发文字即可获得模型回复。每条文字消息都会独立调用已配置的模型，只携带这一条消息。定时截图继续按原计划运行，截图答案也会发到同一个聊天窗口。
 
 ## 截图与调度
 

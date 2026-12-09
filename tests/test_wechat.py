@@ -4,12 +4,16 @@ import asyncio
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpx
+from openai import AsyncOpenAI
 from wxbridge import WeixinMessage
 
 from viper.wechat import (
@@ -28,17 +32,116 @@ from viper.wechat import (
     queue_question_messages,
     send_question_messages,
     select_account,
+    select_account_ui,
     discover_valid_accounts,
     validate_saved_account,
 )
 from viper.cli import build_parser as build_cli_parser
+from viper.cli import main as cli_main
 from viper.screen_analysis import AnalysisResult
+from viper.screen_region_capture import WindowTarget
 from viper.settings import AnalysisConfig, AppSettings, WechatConfig
 from viper.wechat_scheduler import run_application, run_wechat_schedule
 
 
 class WechatIntegrationTests(unittest.TestCase):
-    def test_run_application_replaces_window_config_without_import_error(self) -> None:
+    def test_startup_account_opens_graphical_picker_even_in_a_terminal(self) -> None:
+        async def select(root: Path) -> None:
+            path = root / "wechat.json"
+            path.write_text("{}", encoding="utf-8")
+            config = WechatConfig(path, root / "qr.png", "", 10, 0)
+
+            async def validate(candidate: Path) -> AccountSession:
+                return AccountSession(candidate, "已登录微信")
+
+            picker = SimpleNamespace(
+                wait_for_selection=AsyncMock(return_value={
+                    "event": "existing", "path": str(path),
+                }),
+                close=AsyncMock(),
+            )
+            with patch("viper.wechat.AccountUiClient", return_value=picker):
+                storage, ui = await select_account_ui(config, validator=validate)
+
+            picker.wait_for_selection.assert_awaited_once()
+            picker.close.assert_awaited_once()
+            async with storage:
+                self.assertEqual(storage.path, path.resolve())
+                self.assertIsNone(ui)
+
+        with (
+            tempfile.TemporaryDirectory() as temporary_directory,
+            patch("viper.terminal_menu._virtual_console", return_value=nullcontext(StringIO())),
+            patch.dict("sys.modules", {"msvcrt": SimpleNamespace(
+                getwch=lambda: "\r", kbhit=lambda: True,
+            )}),
+        ):
+            asyncio.run(select(Path(temporary_directory)))
+
+    def test_start_exits_cleanly_when_window_selection_is_cancelled(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("测试提示词", encoding="utf-8")
+            settings = AppSettings(
+                analysis=AnalysisConfig(
+                    prompt_file=prompt_file,
+                    output_dir=root,
+                    screenshot_archive_dir=root / "captures",
+                    qa_records_file=root / "qa_records.json",
+                    model="test-model",
+                    api_base_url="https://example.com",
+                    api_key="test-key",
+                    detail="original",
+                    max_tokens=128,
+                    timeout=10,
+                    delay=0,
+                    capture_mode="window",
+                ),
+                wechat=WechatConfig(
+                    state_file=root / "wechat.json",
+                    qr_file=root / "qr.png",
+                    target_user_id="",
+                    pairing_timeout_seconds=10,
+                    message_delay_seconds=0,
+                ),
+                interval_seconds=60,
+                max_runs=1,
+                run_on_start=True,
+            )
+            storage = SimpleNamespace(close=AsyncMock())
+            runtime = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
+            stdout, stderr = StringIO(), StringIO()
+            with (
+                patch("viper.wechat_scheduler.load_settings", return_value=settings),
+                patch(
+                    "viper.wechat_scheduler.select_account_ui",
+                    AsyncMock(return_value=(storage, None)),
+                ),
+                patch("viper.wechat_scheduler.WechatRuntime", return_value=runtime),
+                patch("viper.wechat_scheduler.mark_account_used", AsyncMock()),
+                patch(
+                    "viper.screen_region_capture.list_visible_windows",
+                    return_value=[WindowTarget(handle=1, title="测试窗口")],
+                ),
+                patch("viper.terminal_menu._virtual_console", return_value=nullcontext(stdout)),
+                patch.dict("sys.modules", {"msvcrt": SimpleNamespace(
+                    getwch=lambda: "\x1b", kbhit=lambda: True,
+                )}),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                exit_code = cli_main(["start"])
+
+            self.assertEqual(exit_code, 0)
+            self.assertIn("已取消窗口选择", stdout.getvalue())
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertNotIn("微信调度器启动", stdout.getvalue())
+            runtime.start.assert_not_awaited()
+            runtime.stop.assert_awaited_once()
+            storage.close.assert_awaited_once()
+
+    def test_run_application_resolves_window_after_graphical_login(self) -> None:
         received_settings: list[AppSettings] = []
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -76,10 +179,15 @@ class WechatIntegrationTests(unittest.TestCase):
             storage = SimpleNamespace(
                 close=AsyncMock(),
             )
+            account_ui = SimpleNamespace(close=AsyncMock())
             runtime = SimpleNamespace(
                 start=AsyncMock(),
                 stop=AsyncMock(),
             )
+
+            def resolve_window(config: AnalysisConfig, *, keyboard: bool) -> AnalysisConfig:
+                runtime.start.assert_awaited_once_with(account_ui)
+                return resolved
 
             async def fake_schedule(
                 active_settings: AppSettings,
@@ -90,13 +198,13 @@ class WechatIntegrationTests(unittest.TestCase):
             with (
                 patch(
                     "viper.wechat_scheduler.select_account_ui",
-                    AsyncMock(return_value=(storage, None)),
+                    AsyncMock(return_value=(storage, account_ui)),
                 ),
                 patch("viper.wechat_scheduler.WechatRuntime", return_value=runtime),
                 patch("viper.wechat_scheduler.mark_account_used", AsyncMock()),
                 patch(
                     "viper.wechat_scheduler.resolve_window_config",
-                    return_value=resolved,
+                    side_effect=resolve_window,
                 ),
                 patch(
                     "viper.wechat_scheduler.run_wechat_schedule",
@@ -104,6 +212,7 @@ class WechatIntegrationTests(unittest.TestCase):
                 ),
             ):
                 asyncio.run(run_application(settings))
+            account_ui.close.assert_awaited_once()
 
         self.assertEqual(len(received_settings), 1)
         self.assertEqual(received_settings[0].analysis.window_handle, 123)
@@ -426,6 +535,68 @@ class WechatIntegrationTests(unittest.TestCase):
 
             asyncio.run(bind())
 
+    def test_wechat_text_requests_are_independent_chat_completions(self) -> None:
+        requests: list[dict[str, Any]] = []
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "模型回复"}},
+            ]})
+
+        async def chat(root: Path) -> None:
+            config = AnalysisConfig(
+                prompt_file=root / "prompt.txt",
+                output_dir=root,
+                screenshot_archive_dir=root / "captures",
+                qa_records_file=root / "qa_records.json",
+                model="test-model",
+                api_base_url="https://example.com/v1",
+                api_key="test-key",
+                detail="original",
+                max_tokens=128,
+                timeout=10,
+                delay=0,
+            )
+
+            def open_client(**options: Any) -> AsyncOpenAI:
+                return AsyncOpenAI(
+                    **options,
+                    http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer)),
+                )
+
+            async with JsonFileStorage(root / "wechat.json") as storage:
+                runtime = WechatRuntime(
+                    WechatConfig(root / "wechat.json", root / "qr.png", "", 10, 0),
+                    storage,
+                    analysis_config=config,
+                )
+                with patch("viper.wechat.AsyncOpenAI", side_effect=open_client):
+                    for index, prompt in enumerate(("解释这个概念", "写两个例子\n  保留缩进")):
+                        reply = await runtime.adapter.reply(WeixinMessage(
+                            from_user_id="owner", context_token=f"context-{index}",
+                            items=[{"type": 1, "text": prompt}],
+                        ))
+                        self.assertEqual(reply.items[0].text, "模型回复")
+
+                    denied = await runtime.adapter.reply(WeixinMessage(
+                        from_user_id="other", context_token="other-context",
+                        items=[{"type": 1, "text": "不该发送"}],
+                    ))
+                    self.assertIn("未授权", denied.items[0].text)
+                    self.assertEqual(await storage.get(WECHAT_CONTEXT_KEY), "context-1")
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            asyncio.run(chat(Path(temporary_directory)))
+
+        self.assertEqual(requests, [
+            {"model": "test-model", "max_tokens": 128,
+             "messages": [{"role": "user", "content": "解释这个概念"}]},
+            {"model": "test-model", "max_tokens": 128,
+             "messages": [{"role": "user", "content": "写两个例子\n  保留缩进"}]},
+        ])
+
     def test_binding_adapter_rejects_other_user_when_target_is_configured(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             storage = JsonFileStorage(Path(temporary_directory) / "wxbridge.json")
@@ -446,6 +617,40 @@ class WechatIntegrationTests(unittest.TestCase):
             reply_text, context = asyncio.run(attempt())
             self.assertIn("未授权", reply_text)
             self.assertIsNone(context)
+
+    def test_start_waits_for_newly_configured_target_to_bind(self) -> None:
+        async def start(root: Path) -> None:
+            state_file = root / "wechat.json"
+            async with JsonFileStorage(state_file) as storage:
+                await storage.set(WECHAT_TARGET_KEY, "previous-owner")
+                await storage.set(WECHAT_CONTEXT_KEY, "previous-context")
+                runtime = WechatRuntime(
+                    WechatConfig(state_file, root / "qr.png", "current-owner", 10, 0),
+                    storage,
+                )
+
+                async def receive_current_owner(_: float) -> None:
+                    await runtime.adapter.reply(WeixinMessage(
+                        from_user_id="current-owner", context_token="current-context",
+                        items=[{"type": 1, "text": "绑定"}],
+                    ))
+
+                bridge = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
+                with (
+                    patch.object(runtime.auth, "load_token", AsyncMock(return_value=(
+                        "test-token", "test-bot", "https://example.com",
+                    ))),
+                    patch("viper.wechat.WeixinBridge", return_value=bridge),
+                    patch("viper.wechat.asyncio.sleep", side_effect=receive_current_owner),
+                ):
+                    await runtime.start()
+                    await runtime.stop()
+
+                self.assertEqual(await storage.get(WECHAT_TARGET_KEY), "current-owner")
+                self.assertEqual(await storage.get(WECHAT_CONTEXT_KEY), "current-context")
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            asyncio.run(start(Path(temporary_directory)))
 
     def test_send_question_messages_sends_one_message_per_question(self) -> None:
         calls: list[dict[str, Any]] = []
