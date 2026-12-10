@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import threading
 import unittest
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -716,20 +717,11 @@ class WechatIntegrationTests(unittest.TestCase):
             self.assertEqual(len(json.loads(remaining)), 1)
             self.assertEqual(len(calls), 2)
 
-    def test_wechat_schedule_passes_each_question_to_runtime(self) -> None:
+    def test_manual_captures_queue_while_the_model_is_busy(self) -> None:
         question_items = [
             {"question": "问题一", "answer": "答案一", "analysis": "解析一"},
             {"question": "问题二", "answer": "答案二", "analysis": "解析二"},
         ]
-        received: list[list[dict[str, Any]]] = []
-
-        class FakeRuntime:
-            async def send_questions(
-                self,
-                questions: list[dict[str, Any]],
-            ) -> None:
-                received.append(questions)
-
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             analysis = AnalysisConfig(
@@ -754,30 +746,97 @@ class WechatIntegrationTests(unittest.TestCase):
                     pairing_timeout_seconds=10,
                     message_delay_seconds=0,
                 ),
-                interval_seconds=0.001,
+                interval_seconds=0.05,
                 max_runs=1,
                 run_on_start=True,
             )
 
-            def analyzer(_: AnalysisConfig) -> AnalysisResult:
-                return AnalysisResult(
-                    screenshot_path=root / "capture.png",
-                    answer_path=root / "response.md",
-                    metadata_path=root / "metadata.json",
-                    qa_records_path=root / "qa_records.json",
-                    question_items=question_items,
-                    answer="rendered answer",
-                )
+            async def exercise() -> None:
+                loop = asyncio.get_running_loop()
+                release = threading.Event()
+                release_last_capture = threading.Event()
+                captures = asyncio.Queue()
+                replies = asyncio.Queue()
+                limits = asyncio.Queue()
+                callbacks = []
+                captured_count = 0
 
-            asyncio.run(
-                run_wechat_schedule(
-                    settings,
-                    FakeRuntime(),  # type: ignore[arg-type]
-                    analyzer=analyzer,
-                )
-            )
+                @contextmanager
+                def listen(bindings, *, log):
+                    callbacks.extend(callback for _, callback in bindings)
+                    yield
 
-        self.assertEqual(received, [question_items])
+                def capture(_):
+                    nonlocal captured_count
+                    captured_count += 1
+                    loop.call_soon_threadsafe(captures.put_nowait, captured_count)
+                    if captured_count == 5 and not release_last_capture.wait(3):
+                        raise AssertionError("手动截图一直未被释放")
+                    return captured_count
+
+                def analyzer(number: int) -> AnalysisResult:
+                    if number == 1 and not release.wait(3):
+                        raise AssertionError("单次截图未在模型完成前执行")
+                    return AnalysisResult(
+                        screenshot_path=root / f"capture-{number}.png",
+                        answer_path=root / "response.md",
+                        metadata_path=root / "metadata.json",
+                        qa_records_path=root / "qa_records.json",
+                        question_items=[*question_items, {
+                            "question": str(number), "answer": "答案", "analysis": "解析",
+                        }],
+                        answer="rendered answer",
+                    )
+
+                async def send(questions):
+                    replies.put_nowait(questions)
+
+                def log(_, message):
+                    if "达到定时次数上限" in message:
+                        limits.put_nowait(message)
+
+                with patch("viper.wechat_scheduler.append_log", side_effect=log):
+                    task = asyncio.create_task(run_wechat_schedule(
+                        settings, SimpleNamespace(send_questions=send),
+                        capture=capture, analyzer=analyzer, listen=listen,
+                    ))
+                    try:
+                        self.assertEqual(await asyncio.wait_for(captures.get(), 1), 1)
+                        toggle, run_once = callbacks
+                        toggle()  # Pause with the automatic run in flight.
+                        run_once()
+                        run_once()
+                        self.assertEqual(await asyncio.wait_for(captures.get(), 1), 2)
+                        self.assertEqual(await asyncio.wait_for(captures.get(), 1), 3)
+                        self.assertTrue(replies.empty())
+                        release.set()
+                        for number in (1, 2, 3):
+                            reply = await asyncio.wait_for(replies.get(), 1)
+                            self.assertEqual(reply[:-1], question_items)
+                            self.assertEqual(reply[-1]["question"], str(number))
+                        await asyncio.wait_for(limits.get(), 1)
+                        self.assertFalse(task.done())
+                        started = loop.time()
+                        toggle()
+                        self.assertEqual(await asyncio.wait_for(captures.get(), 1), 4)
+                        self.assertGreaterEqual(loop.time() - started, settings.interval_seconds)
+                        await asyncio.wait_for(limits.get(), 1)
+                        run_once()
+                        self.assertEqual(await asyncio.wait_for(captures.get(), 1), 5)
+                        toggle()
+                        # Let the timer expire while the capture worker is occupied.
+                        await asyncio.sleep(settings.interval_seconds * 3)
+                        toggle()
+                        release_last_capture.set()
+                        with self.assertRaises(TimeoutError):
+                            await asyncio.wait_for(captures.get(), settings.interval_seconds * 3)
+                    finally:
+                        release.set()
+                        release_last_capture.set()
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
+            asyncio.run(exercise())
 
 
 if __name__ == "__main__":

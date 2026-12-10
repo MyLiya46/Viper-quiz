@@ -12,6 +12,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from viper.screen_analysis import (
+    analyze_screen,
     ask_LLM,
     build_user_message,
     create_screenshot_path,
@@ -29,12 +30,61 @@ from viper.settings import (
     AnalysisConfig,
     AppSettings,
     ScreenRegion,
+    SettingsError,
     WechatConfig,
     load_settings,
 )
 
 
 class ViperTests(unittest.TestCase):
+    def test_schedule_interval_must_be_finite(self) -> None:
+        template = (Path(__file__).resolve().parents[1] / ".env.example").read_text(
+            encoding="utf-8"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            env_file = Path(temporary_directory) / ".env"
+            for interval in ("nan", "inf"):
+                with self.subTest(interval=interval):
+                    env_file.write_text(
+                        template.replace(
+                            "SCHEDULE_INTERVAL_SECONDS=60",
+                            f"SCHEDULE_INTERVAL_SECONDS={interval}",
+                        ),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(SettingsError, "SCHEDULE_INTERVAL_SECONDS"):
+                        load_settings(env_file)
+
+    def test_screen_analysis_reloads_both_prompts_for_each_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            config = AnalysisConfig(
+                prompt_file=root / "general.txt",
+                personality_prompt_file=root / "personality.txt",
+                output_dir=root / "output",
+                screenshot_archive_dir=root / "captures",
+                qa_records_file=root / "records.json",
+                model="test",
+                api_base_url="https://example.com",
+                api_key="test",
+                detail="original",
+                max_tokens=128,
+                timeout=10,
+                delay=0,
+                region=ScreenRegion(0, 0, 10, 10),
+            )
+            with (
+                patch("viper.screen_analysis.capture_region"),
+                patch("viper.screen_analysis.ask_LLM") as ask,
+            ):
+                for version in (1, 2):
+                    config.prompt_file.write_text(f"通用规则 {version}", encoding="utf-8")
+                    config.personality_prompt_file.write_text(f"测评规则 {version}", encoding="utf-8")
+                    analyze_screen(config)
+                    prompt = ask.call_args.args[1]
+                    self.assertTrue(prompt.startswith(f"通用规则 {version}"))
+                    self.assertTrue(prompt.endswith(f"测评规则 {version}"))
+
     def test_load_settings_reads_all_parameters_from_env(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -83,6 +133,10 @@ class ViperTests(unittest.TestCase):
             self.assertEqual(
                 settings.analysis.prompt_file,
                 (root / "prompts" / "question.txt").resolve(),
+            )
+            self.assertEqual(
+                settings.analysis.personality_prompt_file.name,
+                "personality_assessment.txt",
             )
             self.assertEqual(
                 settings.analysis.output_dir,

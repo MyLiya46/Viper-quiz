@@ -74,6 +74,14 @@ class AnalysisResult:
     answer: str
 
 
+@dataclass(frozen=True, slots=True)
+class CapturedScreen:
+    screenshot_path: Path
+    prompt: str
+    config: AnalysisConfig
+    run_directory: Path
+
+
 def build_parser() -> argparse.ArgumentParser:
     return argparse.ArgumentParser(
         description=(
@@ -91,6 +99,18 @@ def load_prompt(path: Path) -> tuple[Path, str]:
     if not prompt:
         raise AnalysisError(f"提示词文件为空：{prompt_path}")
     return prompt_path, prompt
+
+
+def load_analysis_prompt(config: AnalysisConfig) -> str:
+    _, prompt = load_prompt(config.prompt_file)
+    if config.personality_prompt_file is None:
+        return prompt
+    _, personality_prompt = load_prompt(config.personality_prompt_file)
+    return (
+        f"{prompt}\n\n"
+        "逐题判断题型。以下补充规则仅适用于职业性格测评题。\n\n"
+        f"{personality_prompt}"
+    )
 
 
 def require_api_key(config: AnalysisConfig) -> None:
@@ -337,6 +357,10 @@ def ask_LLM(
     }
     metadata_path = run_directory / "metadata.json"
     answer_path = run_directory / "response.md"
+    if config.personality_prompt_file is not None:
+        metadata["personality_prompt_file"] = str(
+            config.personality_prompt_file.expanduser().resolve()
+        )
 
     try:
         if client is None:
@@ -421,10 +445,10 @@ def ask_LLM(
     )
 
 
-def analyze_screen(config: AnalysisConfig) -> AnalysisResult:
-    """Run one screenshot-and-analysis cycle."""
+def prepare_screen_analysis(config: AnalysisConfig) -> CapturedScreen:
+    """Read the current prompts and archive the screenshot for analysis."""
     enable_windows_dpi_awareness()
-    prompt_path, prompt = load_prompt(config.prompt_file)
+    prompt = load_analysis_prompt(config)
     require_api_key(config)
     run_directory = create_run_directory(config.output_dir)
     screenshot_path = create_screenshot_path(config.screenshot_archive_dir)
@@ -456,31 +480,26 @@ def analyze_screen(config: AnalysisConfig) -> AnalysisResult:
     except (ValueError, OSError, RuntimeError) as error:
         raise AnalysisError(f"截图失败：{error}") from error
 
-    resolved_config = AnalysisConfig(
-        prompt_file=prompt_path,
-        output_dir=config.output_dir,
-        screenshot_archive_dir=config.screenshot_archive_dir,
-        qa_records_file=config.qa_records_file,
-        model=config.model,
-        api_base_url=config.api_base_url,
-        api_key=config.api_key,
-        detail=config.detail,
-        max_tokens=config.max_tokens,
-        timeout=config.timeout,
-        delay=config.delay,
-        region=region,
-        capture_mode=config.capture_mode,
-        window_title=config.window_title,
-        window_handle=config.window_handle,
-        window_title_actual=config.window_title_actual,
-        window_visible_fallback=config.window_visible_fallback,
-    )
-    return ask_LLM(
+    return CapturedScreen(
         screenshot_path,
         prompt,
-        resolved_config,
+        replace(config, region=region),
         run_directory,
     )
+
+
+def analyze_capture(capture: CapturedScreen) -> AnalysisResult:
+    return ask_LLM(
+        capture.screenshot_path,
+        capture.prompt,
+        capture.config,
+        capture.run_directory,
+    )
+
+
+def analyze_screen(config: AnalysisConfig) -> AnalysisResult:
+    """Run one screenshot-and-analysis cycle."""
+    return analyze_capture(prepare_screen_analysis(config))
 
 
 def main() -> int:
@@ -489,7 +508,7 @@ def main() -> int:
         settings = load_settings()
         config = settings.analysis
         require_api_key(config)
-        load_prompt(config.prompt_file)
+        load_analysis_prompt(config)
         config = resolve_window_config(config)
         result = analyze_screen(config)
     except WindowSelectionCancelled as cancellation:

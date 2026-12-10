@@ -7,16 +7,20 @@ import argparse
 import asyncio
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Callable
 
 from .screen_analysis import (
     AnalysisError,
     AnalysisResult,
-    analyze_screen,
-    load_prompt,
+    CapturedScreen,
+    analyze_capture,
+    load_analysis_prompt,
+    prepare_screen_analysis,
     require_api_key,
     resolve_window_config,
 )
@@ -29,10 +33,18 @@ from .settings import (
 )
 from .terminal_menu import SelectionCancelled
 from .wechat import WechatError, WechatRuntime, mark_account_used, select_account_ui
+from .windows_hotkeys import listen_hotkeys
 
 
-Analyzer = Callable[[AnalysisConfig], AnalysisResult]
-Sleeper = Callable[[float], Awaitable[None]]
+@dataclass(frozen=True, slots=True)
+class ScreenshotRequest:
+    label: str
+    finished: asyncio.Future[bool] | None = None
+    deadline: float | None = None
+
+    def complete(self, *, started: bool = True) -> None:
+        if self.finished is not None and not self.finished.done():
+            self.finished.set_result(started)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -54,64 +66,119 @@ async def run_wechat_schedule(
     settings: AppSettings,
     runtime: WechatRuntime,
     *,
-    analyzer: Analyzer = analyze_screen,
-    sleep: Sleeper = asyncio.sleep,
+    capture: Callable[[AnalysisConfig], CapturedScreen] = prepare_screen_analysis,
+    analyzer: Callable[[CapturedScreen], AnalysisResult] = analyze_capture,
+    listen: Callable[..., AbstractContextManager[None]] = listen_hotkeys,
 ) -> None:
-    """Run screenshot analysis sequentially and push each question to WeChat."""
+    """Capture promptly and deliver answers in screenshot order."""
     config = settings.analysis
     interval = settings.interval_seconds
     max_runs = settings.max_runs
     log_path = config.output_dir.expanduser().resolve() / "wechat_scheduler.log"
-    append_log(
-        log_path,
-        (
-            f"微信调度器启动：interval={interval:g}s, "
-            f"max_runs={max_runs or '无限'}, model={config.model}"
-        ),
+    log = partial(append_log, log_path)
+    log(
+        f"微信调度器启动：interval={interval:g}s, "
+        f"max_runs={max_runs or '无限'}, model={config.model}"
     )
 
+    loop = asyncio.get_running_loop()
+    requests: asyncio.Queue[ScreenshotRequest] = asyncio.Queue()
+    screenshots: asyncio.Queue[tuple[ScreenshotRequest, CapturedScreen]] = asyncio.Queue()
+    schedule_changed = asyncio.Event()
+    next_run_at: float | None = loop.time()
     completed_runs = 0
+    manual_runs = 0
     if not settings.run_on_start:
-        append_log(log_path, f"首次运行将在 {interval:g} 秒后开始")
-        await sleep(interval)
+        next_run_at += interval
+        log(f"首次运行将在 {interval:g} 秒后开始")
 
-    while max_runs == 0 or completed_runs < max_runs:
-        run_number = completed_runs + 1
-        append_log(log_path, f"第 {run_number} 次运行开始")
-        try:
-            result = await asyncio.to_thread(analyzer, config)
-            completed_runs += 1
-            append_log(
-                log_path,
-                f"第 {run_number} 次分析完成，共识别 {len(result.question_items)} 道题",
-            )
-        except Exception as error:
-            completed_runs += 1
-            append_log(
-                log_path,
-                f"第 {run_number} 次分析失败：{type(error).__name__}: {error}",
-            )
+    def toggle_schedule() -> None:
+        nonlocal next_run_at, completed_runs
+        if next_run_at is None:
+            if max_runs and completed_runs >= max_runs:
+                completed_runs = 0
+            next_run_at = loop.time() + interval
+            log(f"已恢复定时截图，{interval:g} 秒后可开始下一轮")
         else:
+            next_run_at = None
+            log("已暂停定时截图")
+        schedule_changed.set()
+
+    def run_once() -> None:
+        nonlocal manual_runs
+        manual_runs += 1
+        requests.put_nowait(ScreenshotRequest(f"手动第 {manual_runs} 次"))
+
+    async def take_screenshots() -> None:
+        while True:
+            request = await requests.get()
+            if request.deadline is not None and request.deadline != next_run_at:
+                request.complete(started=False)
+                continue
+            log(f"{request.label}截图开始")
             try:
-                await runtime.send_questions(result.question_items)
-            except WechatError as error:
-                append_log(
-                    log_path,
-                    f"第 {run_number} 次微信发送未完成，消息已保留待重试：{error}",
-                )
+                screenshot = await asyncio.to_thread(capture, config)
+            except Exception as error:
+                log(f"{request.label}截图失败：{type(error).__name__}: {error}")
+                request.complete()
             else:
-                append_log(
-                    log_path,
-                    f"第 {run_number} 次微信发送完成：{result.answer_path}",
-                )
+                screenshots.put_nowait((request, screenshot))
 
-        if max_runs and completed_runs >= max_runs:
-            break
+    async def answer_screenshots() -> None:
+        while True:
+            request, screenshot = await screenshots.get()
+            try:
+                try:
+                    result = await asyncio.to_thread(analyzer, screenshot)
+                except Exception as error:
+                    log(f"{request.label}分析失败：{type(error).__name__}: {error}")
+                    continue
+                log(f"{request.label}分析完成，共识别 {len(result.question_items)} 道题")
+                try:
+                    await runtime.send_questions(result.question_items)
+                except WechatError as error:
+                    log(f"{request.label}微信发送未完成，消息已保留待重试：{error}")
+                else:
+                    log(f"{request.label}微信发送完成：{result.answer_path}")
+            finally:
+                request.complete()
 
-        append_log(log_path, f"等待 {interval:g} 秒后开始下一次运行")
-        await sleep(interval)
+    async def run_periodically() -> None:
+        nonlocal completed_runs, next_run_at
+        while True:
+            schedule_changed.clear()
+            if next_run_at is None:
+                await schedule_changed.wait()
+                continue
+            delay = next_run_at - loop.time()
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(schedule_changed.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
+                continue
+            finished: asyncio.Future[bool] = loop.create_future()
+            requests.put_nowait(ScreenshotRequest(
+                f"定时第 {completed_runs + 1} 次", finished, next_run_at,
+            ))
+            if not await finished:
+                continue
+            completed_runs += 1
+            if max_runs and completed_runs >= max_runs:
+                next_run_at = None
+                log(f"已达到定时次数上限（{max_runs}），定时截图已暂停")
+            elif next_run_at is not None:
+                next_run_at = loop.time() + interval
 
-    append_log(log_path, f"微信调度器结束：共运行 {completed_runs} 次")
+    bindings = (
+        (settings.toggle_hotkey, toggle_schedule),
+        (settings.run_once_hotkey, run_once),
+    )
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(take_screenshots())
+        tasks.create_task(answer_screenshots())
+        with listen(bindings, log=log):
+            await run_periodically()
 
 
 async def run_application(settings: AppSettings) -> None:
@@ -152,7 +219,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = load_settings()
         config = settings.analysis
         require_api_key(config)
-        load_prompt(config.prompt_file)
+        load_analysis_prompt(config)
     except EOFError:
         print("配置错误：窗口选择被取消或终端没有可用输入", file=sys.stderr)
         return 1

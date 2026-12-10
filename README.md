@@ -57,14 +57,26 @@ test -e .env || cp .env.example .env
 
 首次使用微信模式时扫码登录，再给 Bot 发一条文字消息完成绑定并向模型提问。后续可复用 `state/wechat_accounts/` 中的会话。可通过 `WECHAT_TARGET_USER_ID` 指定接收账号。
 
-运行期间，在 Bot 聊天窗口发文字即可获得模型回复。每条文字消息都会独立调用已配置的模型，只携带这一条消息。定时截图继续按原计划运行，截图答案也会发到同一个聊天窗口。
+运行期间，在 Bot 聊天窗口发文字即可获得模型回复。每条文字消息都会独立调用已配置的模型，只携带这一条消息。截图答案也会发到同一个聊天窗口。
+
+## 后台快捷键
+
+`viper start` 完成登录、绑定和截图目标选择后即可使用。切到其他应用或最小化终端时，快捷键仍然有效。
+
+| 默认快捷键 | 操作 | `.env` 配置 |
+| --- | --- | --- |
+| `Ctrl+Alt+Shift+P` | 暂停或恢复定时截图 | `HOTKEY_TOGGLE_SCHEDULE` |
+| `Ctrl+Alt+Shift+S` | 手动截图一次，问答并推送到微信 | `HOTKEY_RUN_ONCE` |
+
+暂停后，已开始的定时任务照常完成，单次快捷键仍可用。手动触发会先截图，之后按截图顺序问答和推送。待处理任务保留在本次运行中。组合键可用 `Ctrl`、`Alt`、`Shift` 搭配一个字母、数字或功能键（F12 除外）。注册失败、暂停和恢复状态写入调度日志。
 
 ## 截图与调度
 
 - `SCREEN_CAPTURE_MODE=window` 使用窗口截图。`WINDOW_TITLE` 留空时手动选择，也可以填写标题片段。最小化窗口可能无法截图。
 - `SCREEN_CAPTURE_MODE=screen` 使用屏幕截图。`SCREEN_REGION=all` 截取所有显示器，也可以用 `x,y,width,height` 限定范围。
-- `SCHEDULE_INTERVAL_SECONDS` 是每轮结束后的等待时间。`SCHEDULE_MAX_RUNS=0` 表示持续运行，按 `Ctrl+C` 停止。
-- 修改 `.env` 后重启。提示词 `prompts/screen_analysis.txt` 每轮重新读取。
+- `SCHEDULE_RUN_ON_START` 控制启动时是否立即跑第一轮。`SCHEDULE_INTERVAL_SECONDS` 是每轮定时任务结束或恢复轮询后的等待时间。
+- `SCHEDULE_MAX_RUNS=0` 表示定时轮询无次数限制。达到定时上限时，轮询暂停，快捷键和微信会话继续运行。此时恢复轮询会重新计数，手动截图另计。按 `Ctrl+C` 退出程序。
+- 修改 `.env` 后重启。每次截图问答都会重新读取 `PROMPT_FILE`（默认 `prompts/screen_analysis.txt`）和 `prompts/personality_assessment.txt`。同一张截图有多道题时，模型逐题判断是否应用性格测评规则。
 
 ## 输出
 

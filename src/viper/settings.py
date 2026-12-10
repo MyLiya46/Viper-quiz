@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -12,6 +13,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ENV_FILE = PROJECT_ROOT / ".env"
 ALLOWED_DETAIL_LEVELS = {"low", "high", "original", "auto"}
 ALLOWED_CAPTURE_MODES = {"screen", "window"}
+DEFAULT_TOGGLE_HOTKEY = "Ctrl+Alt+Shift+P"
+DEFAULT_RUN_ONCE_HOTKEY = "Ctrl+Alt+Shift+S"
 
 
 class SettingsError(ValueError):
@@ -49,6 +52,7 @@ class AnalysisConfig:
     window_handle: int | None = None
     window_title_actual: str = ""
     window_visible_fallback: bool = False
+    personality_prompt_file: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +73,8 @@ class AppSettings:
     interval_seconds: float
     max_runs: int
     run_on_start: bool
+    toggle_hotkey: str = DEFAULT_TOGGLE_HOTKEY
+    run_once_hotkey: str = DEFAULT_RUN_ONCE_HOTKEY
 
 
 def _required(values: dict[str, str | None], name: str, env_path: Path) -> str:
@@ -93,6 +99,8 @@ def _parse_float(name: str, raw: str, *, allow_zero: bool) -> float:
         value = float(raw)
     except ValueError:
         raise SettingsError(f"{name} 必须是数字，当前值：{raw!r}") from None
+    if not math.isfinite(value):
+        raise SettingsError(f"{name} 必须是有限数字，当前值：{raw!r}")
     if value < 0 or (value == 0 and not allow_zero):
         requirement = "不能小于 0" if allow_zero else "必须大于 0"
         raise SettingsError(f"{name} {requirement}，当前值：{value}")
@@ -170,6 +178,7 @@ def load_settings(env_file: Path = DEFAULT_ENV_FILE) -> AppSettings:
             env_path.parent,
             _required(values, "PROMPT_FILE", env_path),
         ),
+        personality_prompt_file=PROJECT_ROOT / "prompts" / "personality_assessment.txt",
         output_dir=_resolve_path(
             env_path.parent,
             _required(values, "OUTPUT_DIR", env_path),
@@ -257,4 +266,6 @@ def load_settings(env_file: Path = DEFAULT_ENV_FILE) -> AppSettings:
             "SCHEDULE_RUN_ON_START",
             _required(values, "SCHEDULE_RUN_ON_START", env_path),
         ),
+        toggle_hotkey=(values.get("HOTKEY_TOGGLE_SCHEDULE") or DEFAULT_TOGGLE_HOTKEY).strip(),
+        run_once_hotkey=(values.get("HOTKEY_RUN_ONCE") or DEFAULT_RUN_ONCE_HOTKEY).strip(),
     )

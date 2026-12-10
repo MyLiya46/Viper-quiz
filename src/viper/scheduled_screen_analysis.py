@@ -15,7 +15,7 @@ from .screen_analysis import (
     AnalysisError,
     AnalysisResult,
     analyze_screen,
-    load_prompt,
+    load_analysis_prompt,
     require_api_key,
     resolve_window_config,
 )
@@ -106,7 +106,7 @@ def main() -> int:
         settings = load_settings()
         config = settings.analysis
         require_api_key(config)
-        load_prompt(config.prompt_file)
+        load_analysis_prompt(config)
         config = resolve_window_config(config)
         settings = replace(settings, analysis=config)
     except WindowSelectionCancelled as cancellation:
